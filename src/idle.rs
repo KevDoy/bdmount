@@ -254,6 +254,7 @@ fn path_exists_fast(path: &Path) -> bool {
 ///
 /// Only watches this disc’s device (and optional folder). Other live mounts
 /// stay out of the wait so one tray can eject while another is still serving.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn wait_until_idle(source: &Path, raw_device: Option<&str>) -> Vec<Holder> {
     wait_until_idle_for(source, raw_device, None)
 }
@@ -317,6 +318,7 @@ fn holder_blocks_eject(h: &Holder, source: &Path) -> bool {
         || p.starts_with(source.to_string_lossy().as_ref())
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn print_eject_verdict(holders: &[Holder], source: &Path) {
     if is_safe_to_eject(holders, source) {
         println!();

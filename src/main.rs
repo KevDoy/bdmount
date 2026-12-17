@@ -2,14 +2,21 @@
 //! on a localhost NFS mount so HandBrake (or anything else) can read it
 //! directly. Decryption is done on the fly through MakeMKV's libmmbd.
 
+mod backup;
+mod bdj_jar;
+mod classfile;
 mod da;
 mod decrypt;
 mod disc;
 mod drives;
+mod hdmv_fallback;
 mod idle;
 mod mmbd;
 mod mount;
+mod movie_object;
 mod rawudf;
+mod region;
+mod region_free;
 mod vfs;
 mod watch;
 
@@ -17,15 +24,22 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::bdj_jar::SignatureMode;
 use crate::mount::{MountOptions, MountedDisc};
+use crate::region::RegionPatch;
+use crate::region_free::{BdjMode, FallbackMode, RegionFreeOptions};
 
 #[derive(Parser)]
-#[command(name = "bdmount", version, about = "On-the-fly decrypted Blu-ray mounts for HandBrake (macOS, via MakeMKV's libmmbd)")]
+#[command(
+    name = "bdmount",
+    version,
+    about = "On-the-fly decrypted Blu-ray mounts for HandBrake (macOS, via MakeMKV's libmmbd)"
+)]
 struct Cli {
     /// Verbose logging (-v info, -vv debug, -vvv trace). RUST_LOG overrides.
     #[arg(short, long, action = clap::ArgAction::Count, global = true)]
@@ -33,6 +47,99 @@ struct Cli {
 
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+/// Shared options for the decrypted mount and the backup command.
+#[derive(Args, Clone, Default)]
+struct DecryptOpts {
+    /// Replace HDMV PSR 20 (region) and PSR 19 (country) reads in
+    /// MovieObject.bdmv with fixed values.
+    #[arg(long)]
+    strip_region: bool,
+
+    /// BD-J JAR handling: `off`, `patch` (keep menus), or `auto` (patch, else HDMV fallback).
+    #[arg(long, value_enum, default_value_t = BdjMode::Off)]
+    bdj: BdjMode,
+
+    /// What to do with BD-J JAR signatures after a patch.
+    /// `strip` for VLC/libbluray. `rebuild` writes MANIFEST.MF and SIG-BD00.SF.
+    #[arg(long, value_enum, default_value_t = SignatureMode::Strip)]
+    bdj_signatures: SignatureMode,
+
+    /// Region-free HDMV backup when BD-J cannot be patched, or when hardware
+    /// compatibility is required: `off`, `direct`, `menu`, or `auto`.
+    #[arg(long, value_enum, default_value_t = FallbackMode::Off)]
+    hdmv_fallback: FallbackMode,
+
+    /// Region code written in place of PSR 20 (`A`, `B`, or `C`). Implies --strip-region.
+    #[arg(long, value_enum)]
+    region: Option<movie_object::Region>,
+
+    /// ISO 3166-1 alpha-2 country code written in place of PSR 19 (for example
+    /// `US` or `JP`). Implies --strip-region. Defaults to US when stripping.
+    #[arg(long, value_parser = movie_object::parse_country)]
+    country: Option<String>,
+
+    /// Keep the AACS directory in the decrypted mount. It is omitted by default.
+    /// `backup` always omits AACS.
+    #[arg(long)]
+    include_aacs: bool,
+}
+
+impl DecryptOpts {
+    fn wants_region_work(&self) -> bool {
+        self.strip_region
+            || self.region.is_some()
+            || self.country.is_some()
+            || self.bdj != BdjMode::Off
+            || self.hdmv_fallback != FallbackMode::Off
+    }
+
+    fn region_patch(&self) -> Option<RegionPatch> {
+        if !self.wants_region_work() {
+            return None;
+        }
+        Some(
+            RegionPatch::from_flags(true, self.region, self.country.clone()).unwrap_or(
+                RegionPatch {
+                    region: movie_object::Region::A,
+                    country: "US".into(),
+                },
+            ),
+        )
+    }
+
+    fn region_free(&self) -> RegionFreeOptions {
+        RegionFreeOptions {
+            region: self.region.unwrap_or(movie_object::Region::A),
+            country: self
+                .country
+                .clone()
+                .or_else(|| self.wants_region_work().then(|| "US".into())),
+            bdj: self.bdj,
+            signatures: self.bdj_signatures,
+            fallback: self.hdmv_fallback,
+        }
+    }
+
+    fn skip_aacs(&self) -> bool {
+        !self.include_aacs
+    }
+}
+
+fn mount_options(
+    cache_mib: usize,
+    mountpoint: Option<PathBuf>,
+    decrypt: &DecryptOpts,
+) -> MountOptions {
+    MountOptions {
+        cache_bytes: cache_mib * 1024 * 1024,
+        mountpoint,
+        region: decrypt.region_patch(),
+        skip_aacs: decrypt.skip_aacs(),
+        region_free: decrypt.region_free(),
+        ..MountOptions::default()
+    }
 }
 
 #[derive(Subcommand)]
@@ -63,6 +170,20 @@ enum Cmd {
         /// Decrypted-unit cache size in MiB
         #[arg(long, default_value_t = 64)]
         cache_mib: usize,
+        #[command(flatten)]
+        decrypt: DecryptOpts,
+    },
+    /// Copy a disc to a decrypted folder.
+    ///
+    /// AACS is always omitted. `--strip-region` rewrites HDMV checks.
+    /// `--bdj` rewrites BD-J JARs. `--hdmv-fallback` builds a region-free HDMV disc.
+    Backup {
+        /// Blu-ray folder (the directory that contains BDMV) or a raw device (`/dev/rdiskN`).
+        source: PathBuf,
+        /// Destination directory. Created if missing. Must be empty.
+        dest: PathBuf,
+        #[command(flatten)]
+        decrypt: DecryptOpts,
     },
     /// Unmount a decrypted view (or all of them).
     Unmount {
@@ -82,6 +203,8 @@ enum Cmd {
         /// Decrypted-unit cache size in MiB per disc
         #[arg(long, default_value_t = 64)]
         cache_mib: usize,
+        #[command(flatten)]
+        decrypt: DecryptOpts,
     },
     /// Show active decrypted mounts and whether the drive is safe to eject.
     Status {
@@ -121,19 +244,34 @@ async fn main() -> Result<()> {
 
     match cli.cmd {
         Cmd::List => cmd_list(),
-        Cmd::Probe { volume, units, all_streams } => cmd_probe(volume, units, all_streams).await,
-        Cmd::Mount { device, volume, mountpoint, cache_mib } => {
-            cmd_mount(device, volume, mountpoint, cache_mib).await
-        }
+        Cmd::Probe {
+            volume,
+            units,
+            all_streams,
+        } => cmd_probe(volume, units, all_streams).await,
+        Cmd::Mount {
+            device,
+            volume,
+            mountpoint,
+            cache_mib,
+            decrypt,
+        } => cmd_mount(device, volume, mountpoint, cache_mib, decrypt).await,
+        Cmd::Backup {
+            source,
+            dest,
+            decrypt,
+        } => cmd_backup(source, dest, decrypt).await,
         Cmd::Unmount { mountpoint, all } => cmd_unmount(mountpoint, all),
-        Cmd::Watch { poll, include_unprotected, cache_mib } => {
+        Cmd::Watch {
+            poll,
+            include_unprotected,
+            cache_mib,
+            decrypt,
+        } => {
             watch::run(watch::WatchOptions {
                 poll: Duration::from_secs(poll.max(1)),
                 include_unprotected,
-                mount: MountOptions {
-                    cache_bytes: cache_mib * 1024 * 1024,
-                    ..MountOptions::default()
-                },
+                mount: mount_options(cache_mib, None, &decrypt),
             })
             .await
         }
@@ -177,7 +315,11 @@ fn cmd_list() -> Result<()> {
             println!(
                 "  {:<40} {}",
                 v.path.display(),
-                if v.protected { "AACS protected" } else { "unprotected" }
+                if v.protected {
+                    "AACS protected"
+                } else {
+                    "unprotected"
+                }
             );
         }
     }
@@ -228,7 +370,10 @@ fn cmd_status(json: bool) -> Result<()> {
                 d.bus,
                 d.media_class,
                 d.state,
-                d.label.as_deref().map(|l| format!("  {l}")).unwrap_or_default()
+                d.label
+                    .as_deref()
+                    .map(|l| format!("  {l}"))
+                    .unwrap_or_default()
             );
         }
     }
@@ -248,7 +393,13 @@ fn cmd_eject(device: Option<PathBuf>) -> Result<()> {
                     device: device.as_ref().map(|p| p.display().to_string()),
                     all: device.is_none(),
                 });
-                info!("asked bdmount mount (pid {pid}) to eject {}", device.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "all".into()));
+                info!(
+                    "asked bdmount mount (pid {pid}) to eject {}",
+                    device
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "all".into())
+                );
                 let deadline = Instant::now() + Duration::from_secs(45);
                 while Instant::now() < deadline && process_alive(pid) {
                     std::thread::sleep(Duration::from_millis(200));
@@ -311,8 +462,14 @@ fn take_over_os_bd_if_needed(only: &[PathBuf]) -> Result<Option<PathBuf>> {
                 continue;
             }
         }
-        info!("Finder already mounted {}; taking over after a polite unmount", v.path.display());
-        println!("Finder already mounted {}. Releasing it so we can claim the drive…", v.path.display());
+        info!(
+            "Finder already mounted {}; taking over after a polite unmount",
+            v.path.display()
+        );
+        println!(
+            "Finder already mounted {}. Releasing it so we can claim the drive…",
+            v.path.display()
+        );
         let bsd = raw.as_deref().and_then(|r| {
             let rest = r.trim_start_matches("/dev/r").trim_start_matches("/dev/");
             rawudf::bsd_whole_disk(rest).or_else(|| Some(rest.to_string()))
@@ -322,7 +479,11 @@ fn take_over_os_bd_if_needed(only: &[PathBuf]) -> Result<Option<PathBuf>> {
             paths.extend(idle::optical_paths(&v.path, Some(r)));
         }
         let holders = idle::holders_on(&paths);
-        let hard: Vec<_> = holders.iter().filter(|h| idle::is_hard_os_udf_holder(h)).cloned().collect();
+        let hard: Vec<_> = holders
+            .iter()
+            .filter(|h| idle::is_hard_os_udf_holder(h))
+            .cloned()
+            .collect();
         if !hard.is_empty() {
             let list = hard
                 .iter()
@@ -347,7 +508,10 @@ fn take_over_os_bd_if_needed(only: &[PathBuf]) -> Result<Option<PathBuf>> {
             std::thread::sleep(Duration::from_millis(200));
         }
         let Some(bsd) = bsd else {
-            bail!("released {} but could not resolve /dev/rdiskN", v.path.display());
+            bail!(
+                "released {} but could not resolve /dev/rdiskN",
+                v.path.display()
+            );
         };
         da::claim_bsd(bsd.clone());
         let dev = rawudf::open_bd_rdisk_for_bsd(&bsd, Duration::from_secs(20))?;
@@ -412,7 +576,10 @@ async fn cmd_probe(volume: Option<PathBuf>, units: u64, all_streams: bool) -> Re
 
     let mut targets: Vec<&disc::Node> = Vec::new();
     if all_streams {
-        targets.extend(tree.iter().filter(|n| matches!(n.kind, disc::NodeKind::Encrypted { .. })));
+        targets.extend(
+            tree.iter()
+                .filter(|n| matches!(n.kind, disc::NodeKind::Encrypted { .. })),
+        );
         targets.sort_by_key(|n| n.name.clone());
     } else if let Some(n) = tree.largest_encrypted() {
         targets.push(n);
@@ -453,7 +620,10 @@ async fn cmd_probe(volume: Option<PathBuf>, units: u64, all_streams: bool) -> Re
         println!("OK: {total_ok} units decrypted to clean MPEG-TS. The libmmbd chain works.");
         Ok(())
     } else {
-        warn!("{total_bad} of {} units did not decrypt cleanly", total_ok + total_bad);
+        warn!(
+            "{total_bad} of {} units did not decrypt cleanly",
+            total_ok + total_bad
+        );
         bail!("decryption check failed")
     }
 }
@@ -464,7 +634,11 @@ fn publish_live(live: &[MountedDisc], state: idle::State) {
         first.map(|m| m.source()),
         first.map(|m| m.mountpoint()),
         first.and_then(|m| m.raw_device()),
-        if live.is_empty() { idle::State::Opening } else { state },
+        if live.is_empty() {
+            idle::State::Opening
+        } else {
+            state
+        },
     );
     snap.mount_pid = Some(std::process::id());
     if live.len() > 1 {
@@ -485,11 +659,29 @@ fn publish_live(live: &[MountedDisc], state: idle::State) {
     idle::write_snapshot(&snap);
 }
 
+async fn cmd_backup(source: PathBuf, dest: PathBuf, decrypt: DecryptOpts) -> Result<()> {
+    let opts = backup::BackupOptions {
+        region: decrypt.region_patch(),
+        region_free: decrypt.region_free(),
+    };
+    let dest_display = dest.clone();
+    let report = tokio::task::spawn_blocking(move || backup::run(&source, &dest, &opts)).await??;
+    region::print_report_opts(&report.region, !decrypt.region_free().enabled());
+    region_free::print_ladder(&report.ladder);
+    println!(
+        "wrote {} files to {} (AACS omitted)",
+        report.files,
+        dest_display.display()
+    );
+    Ok(())
+}
+
 async fn cmd_mount(
     devices: Vec<PathBuf>,
     volume: Option<PathBuf>,
     mountpoint: Option<PathBuf>,
     cache_mib: usize,
+    decrypt: DecryptOpts,
 ) -> Result<()> {
     da::install_claim_hook();
     if let Some(v) = &volume {
@@ -512,15 +704,23 @@ async fn cmd_mount(
     } else {
         println!(
             "Watching {}.",
-            only.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+            only.iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
 
-    let opts_base = MountOptions {
-        cache_bytes: cache_mib * 1024 * 1024,
-        mountpoint,
-        ..MountOptions::default()
-    };
+    let opts_base = mount_options(cache_mib, mountpoint, &decrypt);
+    if let Some(patch) = &opts_base.region {
+        println!(
+            "Removing HDMV PSR 20/PSR 19 checks (region {}, country {}). BD-J checks are not patched.",
+            patch.region, patch.country
+        );
+    }
+    if !opts_base.skip_aacs {
+        println!("AACS will be included in the decrypted view.");
+    }
     let mut live: Vec<MountedDisc> = Vec::new();
     publish_live(&live, idle::State::Opening);
 
@@ -569,7 +769,10 @@ async fn handle_eject_request(live: &mut Vec<MountedDisc>, req: &idle::EjectRequ
     let mut remain = Vec::new();
     for md in live.drain(..) {
         let hit = req.all
-            || req.device.as_ref().is_some_and(|d| rawudf::devices_match(md.source(), Path::new(d)));
+            || req
+                .device
+                .as_ref()
+                .is_some_and(|d| rawudf::devices_match(md.source(), Path::new(d)));
         if !hit {
             remain.push(md);
             continue;
