@@ -14,10 +14,11 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::decrypt::DecryptEngine;
-use crate::disc::{self, DiscTree};
+use crate::disc::{self, DiscTree, TreeOptions};
 use crate::idle::{self, Snapshot, State};
 use crate::mmbd::Mmbd;
 use crate::rawudf::RawUdf;
+use crate::region::{self, RegionPatch};
 use crate::vfs::BdFs;
 
 /// Default cache for decrypted units.
@@ -28,7 +29,9 @@ pub fn default_base_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("BDMOUNT_BASE") {
         return PathBuf::from(p);
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
     home.join("BluRay Decrypted")
 }
 
@@ -38,6 +41,11 @@ pub struct MountOptions {
     pub cache_bytes: usize,
     /// Explicit mountpoint; otherwise `<base_dir>/<label>`.
     pub mountpoint: Option<PathBuf>,
+    /// When set, `MovieObject.bdmv` in the mounted view has PSR 19 / PSR 20
+    /// reads replaced with these immediates.
+    pub region: Option<RegionPatch>,
+    /// Omit the root `AACS/` directory from the mounted view.
+    pub skip_aacs: bool,
 }
 
 impl Default for MountOptions {
@@ -46,6 +54,8 @@ impl Default for MountOptions {
             base_dir: default_base_dir(),
             cache_bytes: DEFAULT_CACHE_BYTES,
             mountpoint: None,
+            region: None,
+            skip_aacs: true,
         }
     }
 }
@@ -117,6 +127,7 @@ fn registry() -> std::sync::MutexGuard<'static, Vec<MountedDisc>> {
 }
 
 /// Find the live mount whose source volume or mountpoint is `path`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn find_by_path(path: &Path) -> Option<MountedDisc> {
     registry()
         .iter()
@@ -129,21 +140,29 @@ pub fn find_by_path(path: &Path) -> Option<MountedDisc> {
 /// such processes are leftovers from a crashed/killed host and would
 /// otherwise sit around forever holding memory. Returns how many were killed.
 pub fn reap_orphaned_helpers() -> usize {
-    let Ok(out) = Command::new("/bin/ps").args(["-axo", "pid=,ppid=,command="]).output() else {
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-axo", "pid=,ppid=,command="])
+        .output()
+    else {
         return 0;
     };
     let mut killed = 0;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut it = line.split_whitespace();
-        let (Some(pid), Some(ppid)) = (it.next(), it.next()) else { continue };
+        let (Some(pid), Some(ppid)) = (it.next(), it.next()) else {
+            continue;
+        };
         let cmd: Vec<&str> = it.collect();
-        if ppid != "1" || cmd.len() < 2 || !cmd[0].ends_with("/makemkvcon") || cmd[1] != "guiserver" {
+        if ppid != "1" || cmd.len() < 2 || !cmd[0].ends_with("/makemkvcon") || cmd[1] != "guiserver"
+        {
             continue;
         }
         if let Ok(pid) = pid.parse::<i32>() {
             // They ignore SIGTERM once their pipe is gone, so use SIGKILL.
             if unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {
-                warn!("killed orphaned makemkvcon helper (pid {pid}) left behind by an earlier crash");
+                warn!(
+                    "killed orphaned makemkvcon helper (pid {pid}) left behind by an earlier crash"
+                );
                 killed += 1;
             }
         }
@@ -174,23 +193,36 @@ impl MountedDisc {
         let source = if source.starts_with("/dev/") {
             source.to_path_buf()
         } else {
-            source.canonicalize().with_context(|| format!("cannot access {}", source.display()))?
+            source
+                .canonicalize()
+                .with_context(|| format!("cannot access {}", source.display()))?
         };
 
         let raw_device = if source.starts_with("/dev/r") {
             Some(source.to_string_lossy().into_owned())
         } else if source.starts_with("/dev/") {
-            Some(format!("/dev/r{}", source.file_name().unwrap().to_string_lossy().trim_start_matches('r')))
+            Some(format!(
+                "/dev/r{}",
+                source
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .trim_start_matches('r')
+            ))
         } else {
             disc::raw_device_for_volume(&source)
         };
 
         let src = source.clone();
-        let cache = opts.cache_bytes;
+        let opts_io = opts.clone();
         let (tree, engine) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let cache = opts_io.cache_bytes;
+            let tree_opts = TreeOptions {
+                skip_aacs: opts_io.skip_aacs,
+            };
             if src.starts_with("/dev/") {
                 let udf = Arc::new(Mutex::new(RawUdf::open(&src)?));
-                let tree = DiscTree::scan_udf(&udf)?;
+                let mut tree = DiscTree::scan_udf_with(&udf, &tree_opts)?;
                 info!(
                     "{}: {} files, {} encrypted streams (raw UDF, no /Volumes)",
                     tree.label, tree.file_count, tree.encrypted_count
@@ -205,11 +237,20 @@ impl MountedDisc {
                     mmbd.disc_id().map(hex).unwrap_or_default()
                 );
                 let engine = Arc::new(DecryptEngine::new_with_udf(mmbd, cache, udf));
+                let report =
+                    region::prepare(&mut tree, opts_io.region.as_ref(), |node, offset, count| {
+                        engine.read(node, offset, count)
+                    });
+                region::print_report(&report);
                 Ok((tree, engine))
             } else {
-                let vol = disc::inspect_volume(&src)
-                    .ok_or_else(|| anyhow!("{} is not a Blu-ray volume (no BDMV/index.bdmv)", src.display()))?;
-                let tree = DiscTree::scan(&src)?;
+                let vol = disc::inspect_volume(&src).ok_or_else(|| {
+                    anyhow!(
+                        "{} is not a Blu-ray volume (no BDMV/index.bdmv)",
+                        src.display()
+                    )
+                })?;
+                let mut tree = DiscTree::scan_with(&src, &tree_opts)?;
                 info!(
                     "{}: {} files, {} encrypted streams",
                     tree.label, tree.file_count, tree.encrypted_count
@@ -223,6 +264,11 @@ impl MountedDisc {
                     Some(m) => Arc::new(DecryptEngine::new(m, cache)),
                     None => Arc::new(DecryptEngine::new(Mmbd::new()?, cache)),
                 };
+                let report =
+                    region::prepare(&mut tree, opts_io.region.as_ref(), |node, offset, count| {
+                        engine.read(node, offset, count)
+                    });
+                region::print_report(&report);
                 Ok((tree, engine))
             }
         })
@@ -344,8 +390,11 @@ impl MountedDisc {
         if unmount_view {
             let _ = std::fs::remove_dir(&inner.mountpoint);
         }
-        let leftovers =
-            idle::wait_until_idle_for(&inner.source, inner.raw_device.as_deref(), Some(&inner.mountpoint));
+        let leftovers = idle::wait_until_idle_for(
+            &inner.source,
+            inner.raw_device.as_deref(),
+            Some(&inner.mountpoint),
+        );
         let s = inner.engine.stats();
         info!(
             "released {}: {} units decrypted, {} cache hits, {} MiB served, {} errors",
@@ -403,17 +452,30 @@ fn hex(id: [u8; 20]) -> String {
 fn sanitize(label: &str) -> String {
     let s: String = label
         .chars()
-        .map(|c| if c == '/' || c == ':' || c == '\0' { '_' } else { c })
+        .map(|c| {
+            if c == '/' || c == ':' || c == '\0' {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     let s = s.trim();
-    if s.is_empty() { "BluRay".to_string() } else { s.to_string() }
+    if s.is_empty() {
+        "BluRay".to_string()
+    } else {
+        s.to_string()
+    }
 }
 
 fn prepare_mountpoint(mp: &Path) -> Result<()> {
     if is_mounted(mp) {
         // Our mountpoints are dedicated directories, so anything mounted
         // there is a leftover from a bdmount that died without unmounting.
-        warn!("{} still has a stale mount from a previous run; unmounting it", mp.display());
+        warn!(
+            "{} still has a stale mount from a previous run; unmounting it",
+            mp.display()
+        );
         unmount_path(mp).with_context(|| {
             format!(
                 "{} already has something mounted on it and it could not be unmounted; \
@@ -449,7 +511,8 @@ fn run_mount_nfs(port: u16, mountpoint: &Path) -> Result<()> {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    let hint = if stderr.contains("Operation not permitted") || stderr.contains("Permission denied") {
+    let hint = if stderr.contains("Operation not permitted") || stderr.contains("Permission denied")
+    {
         "\nhint: macOS refused an unprivileged NFS mount here. Make sure the mountpoint is a directory you own, \
          or run bdmount with sudo."
     } else {
@@ -465,7 +528,10 @@ pub fn unmount_os_volume_polite(mp: &Path) -> Result<()> {
         return Ok(());
     }
     let timeout = Duration::from_secs(12);
-    for (bin, args) in [("/sbin/umount", vec![] as Vec<&str>), ("/usr/sbin/diskutil", vec!["unmount"])] {
+    for (bin, args) in [
+        ("/sbin/umount", vec![] as Vec<&str>),
+        ("/usr/sbin/diskutil", vec!["unmount"]),
+    ] {
         match run_unmount_timeout(bin, &args, mp, timeout) {
             Some(true) => {
                 info!("released OS mount {}", mp.display());
@@ -522,7 +588,11 @@ pub fn unmount_path(mp: &Path) -> Result<()> {
             return Ok(());
         }
         last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        warn!("{bin} {} {} failed: {last_err}", args.join(" "), mp.display());
+        warn!(
+            "{bin} {} {} failed: {last_err}",
+            args.join(" "),
+            mp.display()
+        );
     }
     bail!("could not unmount {}: {last_err}", mp.display())
 }
@@ -541,8 +611,26 @@ pub struct MountEntry {
 /// discs: a `stat()` on a volume that is half-way through an eject can block
 /// the caller in an uninterruptible kernel wait.
 pub fn mount_table() -> Vec<MountEntry> {
+    #[cfg(target_os = "macos")]
+    {
+        mount_table_macos()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // `getfsstat` and `statfs.f_mntonname` are macOS. Unit tests run on
+        // Linux; the mount table is only needed when serving a disc.
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mount_table_macos() -> Vec<MountEntry> {
     fn cstr(buf: &[libc::c_char]) -> String {
-        let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+        let bytes: Vec<u8> = buf
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
         String::from_utf8_lossy(&bytes).into_owned()
     }
     unsafe {

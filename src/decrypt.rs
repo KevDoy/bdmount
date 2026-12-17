@@ -116,6 +116,13 @@ impl DecryptEngine {
         if self.is_shutting_down() {
             anyhow::bail!("decryption engine has been shut down");
         }
+        if let NodeKind::Overlay { data } = &node.kind {
+            let data = slice_bytes(data, offset, count);
+            self.stats
+                .bytes_served
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
+            return Ok(data);
+        }
         let NodeKind::Encrypted { name_flags } = node.kind else {
             return self.read_source(node, offset, count);
         };
@@ -143,8 +150,12 @@ impl DecryptEngine {
                 }
             }
             if all_hit {
-                self.stats.units_cached.fetch_add(last_unit - first_unit + 1, Ordering::Relaxed);
-                self.stats.bytes_served.fetch_add(out.len() as u64, Ordering::Relaxed);
+                self.stats
+                    .units_cached
+                    .fetch_add(last_unit - first_unit + 1, Ordering::Relaxed);
+                self.stats
+                    .bytes_served
+                    .fetch_add(out.len() as u64, Ordering::Relaxed);
                 self.note_read(node.id, end);
                 return Ok(out);
             }
@@ -164,7 +175,11 @@ impl DecryptEngine {
             let last = self.last_end.lock().unwrap().get(&node.id).copied();
             matches!(last, Some(prev) if offset.abs_diff(prev) <= SEQUENTIAL_SLACK)
         };
-        let window_units = if sequential { SEQUENTIAL_WINDOW_UNITS } else { RANDOM_WINDOW_UNITS };
+        let window_units = if sequential {
+            SEQUENTIAL_WINDOW_UNITS
+        } else {
+            RANDOM_WINDOW_UNITS
+        };
         // Opened per miss and closed on return; see the note on the struct.
         let mut unit = first_unit;
         while unit <= last_unit {
@@ -202,16 +217,26 @@ impl DecryptEngine {
                             Err(e) => {
                                 self.stats.decrypt_errors.fetch_add(1, Ordering::Relaxed);
                                 warn!("{e}");
-                                anyhow::bail!("decryption failed for {} unit {this_unit}", node.path.display());
+                                anyhow::bail!(
+                                    "decryption failed for {} unit {this_unit}",
+                                    node.path.display()
+                                );
                             }
                         }
                     } else {
                         // Not a TS aligned unit (padding, damaged sector); serve as-is.
-                        debug!("unit {} of {} has no sync byte, passing through", this_unit, node.path.display());
+                        debug!(
+                            "unit {} of {} has no sync byte, passing through",
+                            this_unit,
+                            node.path.display()
+                        );
                     }
                     let mut arr = [0u8; UNIT_SIZE];
                     arr.copy_from_slice(chunk);
-                    self.cache.lock().unwrap().put((name_flags, this_unit), Arc::new(arr));
+                    self.cache
+                        .lock()
+                        .unwrap()
+                        .put((name_flags, this_unit), Arc::new(arr));
                 }
                 append_slice(&mut out, chunk, this_unit, offset, end);
             }
@@ -221,7 +246,9 @@ impl DecryptEngine {
             unit = run_end;
         }
         drop(guard);
-        self.stats.bytes_served.fetch_add(out.len() as u64, Ordering::Relaxed);
+        self.stats
+            .bytes_served
+            .fetch_add(out.len() as u64, Ordering::Relaxed);
         self.note_read(node.id, end);
         Ok(out)
     }
@@ -239,9 +266,11 @@ impl DecryptEngine {
         }
         let rel = node.path.to_string_lossy().into_owned();
         let n = crate::rawudf::PREFETCH_WINDOW.min((node.size - offset) as usize);
-        let _ = std::thread::Builder::new().name("bdmount-prefetch".into()).spawn(move || {
-            let _ = udf.lock().unwrap().prefetch(&rel, offset, n);
-        });
+        let _ = std::thread::Builder::new()
+            .name("bdmount-prefetch".into())
+            .spawn(move || {
+                let _ = udf.lock().unwrap().prefetch(&rel, offset, n);
+            });
     }
 
     /// `(units_decrypted, cache_hits, bytes_served, decrypt_errors)`.
@@ -253,6 +282,16 @@ impl DecryptEngine {
             self.stats.decrypt_errors.load(Ordering::Relaxed),
         )
     }
+}
+
+fn slice_bytes(data: &[u8], offset: u64, count: usize) -> Vec<u8> {
+    let len = data.len() as u64;
+    if offset >= len || count == 0 {
+        return Vec::new();
+    }
+    let start = offset as usize;
+    let end = start.saturating_add(count).min(data.len());
+    data[start..end].to_vec()
 }
 
 /// Copy the part of `unit_buf` (unit number `unit`) that falls inside the
@@ -291,4 +330,18 @@ pub fn read_plain(path: &Path, offset: u64, count: usize) -> Result<Vec<u8>> {
     let got = read_exact_at(&file, &mut buf, offset)?;
     buf.truncate(got);
     Ok(buf)
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::slice_bytes;
+
+    #[test]
+    fn slices_an_overlay() {
+        let data = b"abcdefghij";
+        assert_eq!(slice_bytes(data, 0, 4), b"abcd");
+        assert_eq!(slice_bytes(data, 8, 10), b"ij");
+        assert!(slice_bytes(data, 10, 1).is_empty());
+        assert!(slice_bytes(data, 0, 0).is_empty());
+    }
 }

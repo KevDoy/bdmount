@@ -54,6 +54,9 @@ To compile from source, see [BUILD.md](BUILD.md).
 ```sh
 bdmount -v mount                 # every drive; start before insert
 bdmount -v mount --device /dev/rdisk6 --device /dev/rdisk8
+bdmount -v mount --strip-region  # also remove HDMV region/country checks
+bdmount -v mount --strip-region --region B --country GB
+bdmount backup /dev/rdisk6 ~/Movies/Movie --strip-region
 bdmount eject                    # every disc we are serving
 bdmount eject --device /dev/rdisk6
 bdmount status
@@ -62,6 +65,16 @@ bdmount unmount --all
 bdmount list
 bdmount probe [/dev/rdiskN]
 ```
+
+## Region codes
+
+`--strip-region` (also implied by `--region` or `--country`) rewrites HDMV navigation commands in `BDMV/MovieObject.bdmv` and `BDMV/BACKUP/MovieObject.bdmv`. Reads of PSR 20 (region A/B/C) and PSR 19 (country code) become immediate values, defaulting to region A and country `US`. The same flags work on `mount`, `watch`, and `backup`. Patching is refused unless the file parses and serializes back to the same bytes, and the extension-data offset is left as it was. Versions `0200` (BD-ROM), `0300` (Ultra HD), and `0030` are accepted.
+
+`AACS/` is omitted from the mounted view and from `backup` unless you pass `--include-aacs`.
+
+If the disc has `/BDMV/JAR` or BD-J titles in `index.bdmv`, bdmount prints a warning: Java-based (BD-J) region checks are not patched yet.
+
+The MovieObject parser and PSR 19 / PSR 20 patcher are adapted from [bd-region](https://github.com/zetafunction/bd-region) by Daniel Cheng, MIT License.
 
 `watch` is engine-only. Do not use it as the product.
 
