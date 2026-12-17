@@ -57,6 +57,9 @@ bdmount -v mount --device /dev/rdisk6 --device /dev/rdisk8
 bdmount -v mount --strip-region  # also remove HDMV region/country checks
 bdmount -v mount --strip-region --region B --country GB
 bdmount backup /dev/rdisk6 ~/Movies/Movie --strip-region
+bdmount backup /path/to/BDMV-parent ~/Movies/Movie --bdj auto --hdmv-fallback auto
+bdmount backup /path/to/BDMV-parent ~/Movies/Movie --bdj patch --bdj-signatures strip
+bdmount backup /path/to/BDMV-parent ~/Movies/Movie --hdmv-fallback direct
 bdmount eject                    # every disc we are serving
 bdmount eject --device /dev/rdisk6
 bdmount status
@@ -70,9 +73,13 @@ bdmount probe [/dev/rdiskN]
 
 `--strip-region` (also implied by `--region` or `--country`) rewrites HDMV navigation commands in `BDMV/MovieObject.bdmv` and `BDMV/BACKUP/MovieObject.bdmv`. Reads of PSR 20 (region A/B/C) and PSR 19 (country code) become immediate values, defaulting to region A and country `US`. The same flags work on `mount`, `watch`, and `backup`. Patching is refused unless the file parses and serializes back to the same bytes, and the extension-data offset is left as it was. Versions `0200` (BD-ROM), `0300` (Ultra HD), and `0030` are accepted.
 
-`AACS/` is omitted from the mounted view and from `backup` unless you pass `--include-aacs`.
+`AACS/` is omitted from the mounted view unless you pass `--include-aacs`. `backup` always omits it.
 
-If the disc has `/BDMV/JAR` or BD-J titles in `index.bdmv`, bdmount prints a warning: Java-based (BD-J) region checks are not patched yet.
+`--bdj patch` rewrites `org.bluray.system.RegisterAccess` inside `BDMV/JAR` and `BDMV/BACKUP/JAR` (and unpacked class folders) to a small `com.z.v` shim, major class version 47. The shim forwards register calls and returns the chosen PSR 20 region (A=1, B=2, C=4) and, when set, PSR 19 country. Its own call to the real `RegisterAccess` is left alone. Known config files (`fp_config.txt`, `playbackconfig.xml`, `projectsettings.xml`, `settings.xml`, `startup.properties`, `bdlive.properties`) have `RegionCheckRequired` / `RegionCodeToCheckFor` updated. `--bdj-signatures strip` drops `SIG-BD00.SF` and the RSA block for VLC and libbluray, keeping `app.discroot.crt`. `--bdj-signatures rebuild` writes a new `MANIFEST.MF` and `SIG-BD00.SF` with `BDJ-Signature-Version: 1.0`. A hardware player can still reject the JAR: the studio key is not available. bdmount says so when the JAR was signed, and when classes look obfuscated.
+
+`--hdmv-fallback direct` (or `auto` after a BD-J patch that does not apply) keeps every `.m2ts` and `.mpls` byte, drops `/BDMV/JAR` and `/AACS`, and writes a region-free `index.bdmv` and `MovieObject.bdmv` that auto-plays the main playlist and lists the other feature playlists. `--hdmv-fallback menu` lists every playlist as a title and points Top Menu at title 1. That menu is the player's title list, not a drawn button overlay.
+
+If the disc has BD-J and neither flag is set, bdmount still warns that Java region checks are not patched yet.
 
 The MovieObject parser and PSR 19 / PSR 20 patcher are adapted from [bd-region](https://github.com/zetafunction/bd-region) by Daniel Cheng, MIT License.
 

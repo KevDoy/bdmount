@@ -3,16 +3,20 @@
 //! directly. Decryption is done on the fly through MakeMKV's libmmbd.
 
 mod backup;
+mod bdj_jar;
+mod classfile;
 mod da;
 mod decrypt;
 mod disc;
 mod drives;
+mod hdmv_fallback;
 mod idle;
 mod mmbd;
 mod mount;
 mod movie_object;
 mod rawudf;
 mod region;
+mod region_free;
 mod vfs;
 mod watch;
 
@@ -25,8 +29,10 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::bdj_jar::SignatureMode;
 use crate::mount::{MountOptions, MountedDisc};
 use crate::region::RegionPatch;
+use crate::region_free::{BdjMode, FallbackMode, RegionFreeOptions};
 
 #[derive(Parser)]
 #[command(
@@ -47,9 +53,23 @@ struct Cli {
 #[derive(Args, Clone, Default)]
 struct DecryptOpts {
     /// Replace HDMV PSR 20 (region) and PSR 19 (country) reads in
-    /// MovieObject.bdmv with fixed values. BD-J (Java) checks are not modified.
+    /// MovieObject.bdmv with fixed values.
     #[arg(long)]
     strip_region: bool,
+
+    /// BD-J JAR handling: `off`, `patch` (keep menus), or `auto` (patch, else HDMV fallback).
+    #[arg(long, value_enum, default_value_t = BdjMode::Off)]
+    bdj: BdjMode,
+
+    /// What to do with BD-J JAR signatures after a patch.
+    /// `strip` for VLC/libbluray. `rebuild` writes MANIFEST.MF and SIG-BD00.SF.
+    #[arg(long, value_enum, default_value_t = SignatureMode::Strip)]
+    bdj_signatures: SignatureMode,
+
+    /// Region-free HDMV backup when BD-J cannot be patched, or when hardware
+    /// compatibility is required: `off`, `direct`, `menu`, or `auto`.
+    #[arg(long, value_enum, default_value_t = FallbackMode::Off)]
+    hdmv_fallback: FallbackMode,
 
     /// Region code written in place of PSR 20 (`A`, `B`, or `C`). Implies --strip-region.
     #[arg(long, value_enum)]
@@ -60,15 +80,46 @@ struct DecryptOpts {
     #[arg(long, value_parser = movie_object::parse_country)]
     country: Option<String>,
 
-    /// Keep the AACS directory in the decrypted mount or backup. It is omitted
-    /// by default so it does not have to be deleted by hand.
+    /// Keep the AACS directory in the decrypted mount. It is omitted by default.
+    /// `backup` always omits AACS.
     #[arg(long)]
     include_aacs: bool,
 }
 
 impl DecryptOpts {
+    fn wants_region_work(&self) -> bool {
+        self.strip_region
+            || self.region.is_some()
+            || self.country.is_some()
+            || self.bdj != BdjMode::Off
+            || self.hdmv_fallback != FallbackMode::Off
+    }
+
     fn region_patch(&self) -> Option<RegionPatch> {
-        RegionPatch::from_flags(self.strip_region, self.region, self.country.clone())
+        if !self.wants_region_work() {
+            return None;
+        }
+        Some(
+            RegionPatch::from_flags(true, self.region, self.country.clone()).unwrap_or(
+                RegionPatch {
+                    region: movie_object::Region::A,
+                    country: "US".into(),
+                },
+            ),
+        )
+    }
+
+    fn region_free(&self) -> RegionFreeOptions {
+        RegionFreeOptions {
+            region: self.region.unwrap_or(movie_object::Region::A),
+            country: self
+                .country
+                .clone()
+                .or_else(|| self.wants_region_work().then(|| "US".into())),
+            bdj: self.bdj,
+            signatures: self.bdj_signatures,
+            fallback: self.hdmv_fallback,
+        }
     }
 
     fn skip_aacs(&self) -> bool {
@@ -86,6 +137,7 @@ fn mount_options(
         mountpoint,
         region: decrypt.region_patch(),
         skip_aacs: decrypt.skip_aacs(),
+        region_free: decrypt.region_free(),
         ..MountOptions::default()
     }
 }
@@ -123,8 +175,8 @@ enum Cmd {
     },
     /// Copy a disc to a decrypted folder.
     ///
-    /// AACS is left out unless --include-aacs is set. Pass --strip-region to
-    /// remove HDMV region and country checks in MovieObject.bdmv.
+    /// AACS is always omitted. `--strip-region` rewrites HDMV checks.
+    /// `--bdj` rewrites BD-J JARs. `--hdmv-fallback` builds a region-free HDMV disc.
     Backup {
         /// Blu-ray folder (the directory that contains BDMV) or a raw device (`/dev/rdiskN`).
         source: PathBuf,
@@ -609,18 +661,17 @@ fn publish_live(live: &[MountedDisc], state: idle::State) {
 
 async fn cmd_backup(source: PathBuf, dest: PathBuf, decrypt: DecryptOpts) -> Result<()> {
     let opts = backup::BackupOptions {
-        skip_aacs: decrypt.skip_aacs(),
         region: decrypt.region_patch(),
+        region_free: decrypt.region_free(),
     };
     let dest_display = dest.clone();
-    let skip_aacs = opts.skip_aacs;
     let report = tokio::task::spawn_blocking(move || backup::run(&source, &dest, &opts)).await??;
-    region::print_report(&report.region);
+    region::print_report_opts(&report.region, !decrypt.region_free().enabled());
+    region_free::print_ladder(&report.ladder);
     println!(
-        "wrote {} files to {}{}",
+        "wrote {} files to {} (AACS omitted)",
         report.files,
-        dest_display.display(),
-        if skip_aacs { " (AACS omitted)" } else { "" }
+        dest_display.display()
     );
     Ok(())
 }

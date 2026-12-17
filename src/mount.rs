@@ -19,6 +19,7 @@ use crate::idle::{self, Snapshot, State};
 use crate::mmbd::Mmbd;
 use crate::rawudf::RawUdf;
 use crate::region::{self, RegionPatch};
+use crate::region_free::{self, RegionFreeOptions};
 use crate::vfs::BdFs;
 
 /// Default cache for decrypted units.
@@ -46,6 +47,8 @@ pub struct MountOptions {
     pub region: Option<RegionPatch>,
     /// Omit the root `AACS/` directory from the mounted view.
     pub skip_aacs: bool,
+    /// BD-J JAR patch and/or the region-free HDMV fallback.
+    pub region_free: RegionFreeOptions,
 }
 
 impl Default for MountOptions {
@@ -56,6 +59,13 @@ impl Default for MountOptions {
             mountpoint: None,
             region: None,
             skip_aacs: true,
+            region_free: RegionFreeOptions {
+                region: crate::movie_object::Region::A,
+                country: None,
+                bdj: region_free::BdjMode::Off,
+                signatures: crate::bdj_jar::SignatureMode::Strip,
+                fallback: region_free::FallbackMode::Off,
+            },
         }
     }
 }
@@ -237,11 +247,7 @@ impl MountedDisc {
                     mmbd.disc_id().map(hex).unwrap_or_default()
                 );
                 let engine = Arc::new(DecryptEngine::new_with_udf(mmbd, cache, udf));
-                let report =
-                    region::prepare(&mut tree, opts_io.region.as_ref(), |node, offset, count| {
-                        engine.read(node, offset, count)
-                    });
-                region::print_report(&report);
+                finish_disc(&mut tree, &engine, &opts_io);
                 Ok((tree, engine))
             } else {
                 let vol = disc::inspect_volume(&src).ok_or_else(|| {
@@ -264,11 +270,7 @@ impl MountedDisc {
                     Some(m) => Arc::new(DecryptEngine::new(m, cache)),
                     None => Arc::new(DecryptEngine::new(Mmbd::new()?, cache)),
                 };
-                let report =
-                    region::prepare(&mut tree, opts_io.region.as_ref(), |node, offset, count| {
-                        engine.read(node, offset, count)
-                    });
-                region::print_report(&report);
+                finish_disc(&mut tree, &engine, &opts_io);
                 Ok((tree, engine))
             }
         })
@@ -442,6 +444,17 @@ impl MountedDisc {
             is_volume_mounted(&self.0.source)
         }
     }
+}
+
+fn finish_disc(tree: &mut DiscTree, engine: &DecryptEngine, opts: &MountOptions) {
+    let report = region::prepare(tree, opts.region.as_ref(), |node, offset, count| {
+        engine.read(node, offset, count)
+    });
+    let ladder = region_free::apply(tree, &opts.region_free, |node, offset, count| {
+        engine.read(node, offset, count)
+    });
+    region::print_report_opts(&report, !opts.region_free.enabled());
+    region_free::print_ladder(&ladder);
 }
 
 fn hex(id: [u8; 20]) -> String {

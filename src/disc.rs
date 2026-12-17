@@ -406,6 +406,105 @@ impl DiscTree {
             .unwrap_or_else(|_| node.path.clone())
     }
 
+    /// Drop `node` and every file under it. Used to omit BD-J trees from a fallback backup.
+    pub fn detach(&mut self, id: NodeId) {
+        if !self.nodes.contains_key(&id) || id == ROOT_ID {
+            return;
+        }
+        let mut doomed = Vec::new();
+        self.collect_subtree(id, &mut doomed);
+        for id in &doomed {
+            let Some((parent, name, is_dir)) = self
+                .nodes
+                .get(id)
+                .map(|node| (node.parent, node.name.clone(), node.is_dir()))
+            else {
+                continue;
+            };
+            if let Some(Node {
+                kind: NodeKind::Dir { children },
+                ..
+            }) = self.nodes.get_mut(&parent)
+            {
+                children.retain(|c| c != id);
+            }
+            self.lookup.remove(&(parent, name));
+            if !is_dir {
+                self.file_count = self.file_count.saturating_sub(1);
+            }
+        }
+        for id in doomed {
+            self.nodes.remove(&id);
+        }
+    }
+
+    fn collect_subtree(&self, id: NodeId, out: &mut Vec<NodeId>) {
+        if out.contains(&id) {
+            return;
+        }
+        out.push(id);
+        for &child in self.children(id) {
+            self.collect_subtree(child, out);
+        }
+    }
+
+    /// Insert `rel` (for example `BDMV/JAR/00000/com/z/v.class`), creating directories as needed.
+    pub fn insert_overlay(&mut self, rel: &str, data: Vec<u8>) -> NodeId {
+        let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+        let mut parent = ROOT_ID;
+        for (i, part) in parts.iter().enumerate() {
+            let last = i + 1 == parts.len();
+            if let Some(id) = self.lookup(parent, part.as_bytes()) {
+                if last {
+                    self.set_overlay(id, data);
+                    return id;
+                }
+                parent = id;
+                continue;
+            }
+            let id = self.nodes.keys().copied().max().unwrap_or(ROOT_ID) + 1;
+            let path = {
+                let parent_path = &self.nodes[&parent].path;
+                if parent_path == Path::new("/") || parent_path.as_os_str().is_empty() {
+                    PathBuf::from(part)
+                } else {
+                    parent_path.join(part)
+                }
+            };
+            let kind = if last {
+                NodeKind::Overlay { data: data.clone() }
+            } else {
+                NodeKind::Dir { children: vec![] }
+            };
+            self.nodes.insert(
+                id,
+                Node {
+                    id,
+                    parent,
+                    name: part.as_bytes().to_vec(),
+                    path,
+                    size: if last { data.len() as u64 } else { 0 },
+                    mtime: UNIX_EPOCH,
+                    kind,
+                },
+            );
+            self.lookup.insert((parent, part.as_bytes().to_vec()), id);
+            if let Some(Node {
+                kind: NodeKind::Dir { children },
+                ..
+            }) = self.nodes.get_mut(&parent)
+            {
+                children.push(id);
+            }
+            if last {
+                self.file_count += 1;
+                return id;
+            }
+            parent = id;
+        }
+        parent
+    }
+
     /// Replace a file's contents. `size` becomes `data.len()`.
     pub fn set_overlay(&mut self, id: NodeId, data: Vec<u8>) {
         let Some(node) = self.nodes.get_mut(&id) else {

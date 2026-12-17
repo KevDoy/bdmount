@@ -118,10 +118,12 @@ where
     RegionReport { bdj, patches }
 }
 
-pub fn print_report(report: &RegionReport) {
-    if let Some(msg) = report.bdj.warning() {
-        warn!("{msg}");
-        eprintln!("warning: {msg}");
+pub fn print_report_opts(report: &RegionReport, warn_unpatched_bdj: bool) {
+    if warn_unpatched_bdj {
+        if let Some(msg) = report.bdj.warning() {
+            warn!("{msg}");
+            eprintln!("warning: {msg}");
+        }
     }
     for patch in &report.patches {
         match &patch.error {
