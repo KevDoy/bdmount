@@ -57,9 +57,12 @@ bdmount -v mount --device /dev/rdisk6 --device /dev/rdisk8
 bdmount -v mount --strip-region  # also remove HDMV region/country checks
 bdmount -v mount --strip-region --region B --country GB
 bdmount backup /dev/rdisk6 ~/Movies/Movie --strip-region
+bdmount backup /path/to/BDMV-parent ~/Movies/Movie.iso
 bdmount backup /path/to/BDMV-parent ~/Movies/Movie --bdj auto --hdmv-fallback auto
 bdmount backup /path/to/BDMV-parent ~/Movies/Movie --bdj patch --bdj-signatures strip
 bdmount backup /path/to/BDMV-parent ~/Movies/Movie --hdmv-fallback direct
+bdmount backup /Volumes/MOVIE ~/Movies/Movie.iso --region-free
+bdmount backup /dev/rdisk3 ~/Movies/Movie --dvd-region-free --dvd-region 1
 bdmount eject                    # every disc we are serving
 bdmount eject --device /dev/rdisk6
 bdmount status
@@ -82,6 +85,25 @@ bdmount probe [/dev/rdiskN]
 If the disc has BD-J and neither flag is set, bdmount still warns that Java region checks are not patched yet.
 
 The MovieObject parser and PSR 19 / PSR 20 patcher are adapted from [bd-region](https://github.com/zetafunction/bd-region) by Daniel Cheng, MIT License.
+
+## Full-disc ISO
+
+`backup` writes a folder. A destination that ends in `.iso`, or `--iso`, writes a disc image instead.
+
+- Blu-ray (`BDMV/`): UDF 2.50, with a metadata partition. AACS is still omitted, and `--strip-region`, `--bdj`, and `--hdmv-fallback` run before the image is packed.
+- DVD (`VIDEO_TS/VIDEO_TS.IFO` starting with `DVDVIDEO-VMG`): hybrid ISO 9660 + Joliet + UDF 1.02, built with `hdiutil makehybrid -iso -joliet -udf -udf-version 1.02`. That ships with macOS. On any other system the command stops and names `hdiutil` instead of writing a partial image.
+
+`mount` is unchanged. A DVD or CD inserted while `bdmount mount` is waiting still appears under `/Volumes`.
+
+## DVD region-free backup
+
+Off unless you pass `--region-free` or `--dvd-region-free`. Without the flag a DVD backup is byte-for-byte, including CSS-scrambled VOBs. `--dvd-region N` (1–8) implies the flag and is the player region written over `SPRM(20)` reads.
+
+With the flag:
+
+- CSS-scrambled title and menu VOBs are decrypted with `libdvdcss`, loaded at runtime with `dlopen` the same way `libmmbd` is. This binary does not link the GPL library. If it is missing, backup stops and prints `brew install libdvdcss` instead of writing scrambled sectors. Set `BDMOUNT_LIBDVDCSS` to point at the library. Unreadable sectors (ARccOS / RipGuard, or a damaged disc) are padded with zeros and counted in a warning.
+- After a `DVDVIDEO-VMG` check, byte `0x23` of `VIDEO_TS.IFO` and `VIDEO_TS.BUP` is set to `0x00`. A set bit in the original mask blocks that region; `0x00` allows every region.
+- RCE checks that read `SPRM(20)` are rewritten in First Play, the VMG menus, and each `VTS_xx_0.IFO` menu and title PGC (and the matching `.BUP`). The read becomes an immediate of the disc's allowed region (lowest clear bit in the original mask, or `--dvd-region`). A wrong-region `Exit`, `Break`, or `JumpSS` back to First Play is replaced with eight zero bytes. Commands are not inserted, deleted, or reordered, so `Goto` line numbers stay valid. An encoding that cannot be rewritten in place is left alone and reported.
 
 `watch` is engine-only. Do not use it as the product.
 

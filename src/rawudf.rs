@@ -417,6 +417,16 @@ impl RawUdf {
         Ok(self.meta(rel)?.size)
     }
 
+    /// Recorded extents as `(absolute byte offset on the device, length)`.
+    /// Empty when the file is stored inside its file entry.
+    pub fn file_extents(&mut self, rel: &str) -> Result<Vec<(u64, u32)>> {
+        let m = self.meta(rel)?;
+        if m.embedded.is_some() {
+            return Ok(Vec::new());
+        }
+        Ok(m.extents)
+    }
+
     fn slice_ahead(a: &Ahead, offset: u64, end: u64) -> Option<Vec<u8>> {
         let a_end = a.off + a.buf.len() as u64;
         if offset >= a.off && end <= a_end {

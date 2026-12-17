@@ -9,8 +9,13 @@ mod da;
 mod decrypt;
 mod disc;
 mod drives;
+mod dvd_backup;
+mod dvd_region;
+mod dvdcss;
 mod hdmv_fallback;
 mod idle;
+mod isoimg;
+mod media;
 mod mmbd;
 mod mount;
 mod movie_object;
@@ -173,15 +178,29 @@ enum Cmd {
         #[command(flatten)]
         decrypt: DecryptOpts,
     },
-    /// Copy a disc to a decrypted folder.
+    /// Copy a disc to a decrypted folder, or to a full-disc `.iso`.
     ///
-    /// AACS is always omitted. `--strip-region` rewrites HDMV checks.
-    /// `--bdj` rewrites BD-J JARs. `--hdmv-fallback` builds a region-free HDMV disc.
+    /// AACS is always omitted from Blu-ray backups. `--strip-region` rewrites
+    /// HDMV checks. `--bdj` rewrites BD-J JARs. `--hdmv-fallback` builds a
+    /// region-free HDMV disc. DVD discs are only handled here (mount still
+    /// lets the OS have them); `--region-free` decrypts CSS and clears DVD
+    /// region checks.
     Backup {
-        /// Blu-ray folder (the directory that contains BDMV) or a raw device (`/dev/rdiskN`).
+        /// Disc folder (`BDMV/` or `VIDEO_TS/` parent) or a raw device (`/dev/rdiskN`).
         source: PathBuf,
-        /// Destination directory. Created if missing. Must be empty.
+        /// Destination directory, or a `.iso` file when it ends in `.iso`.
+        /// Created if missing. A directory must be empty.
         dest: PathBuf,
+        /// Write a full-disc ISO. Implied when the destination ends in `.iso`.
+        #[arg(long)]
+        iso: bool,
+        /// DVD only: decrypt CSS, clear the VMG region mask, and patch RCE
+        /// checks of SPRM(20). Off by default, so a DVD backup stays byte-for-byte.
+        #[arg(long = "region-free", visible_alias = "dvd-region-free")]
+        dvd_region_free: bool,
+        /// DVD player region (1-8) written in place of SPRM(20). Implies `--region-free`.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
+        dvd_region: Option<u8>,
         #[command(flatten)]
         decrypt: DecryptOpts,
     },
@@ -259,8 +278,11 @@ async fn main() -> Result<()> {
         Cmd::Backup {
             source,
             dest,
+            iso,
+            dvd_region_free,
+            dvd_region,
             decrypt,
-        } => cmd_backup(source, dest, decrypt).await,
+        } => cmd_backup(source, dest, iso, dvd_region_free, dvd_region, decrypt).await,
         Cmd::Unmount { mountpoint, all } => cmd_unmount(mountpoint, all),
         Cmd::Watch {
             poll,
@@ -659,20 +681,46 @@ fn publish_live(live: &[MountedDisc], state: idle::State) {
     idle::write_snapshot(&snap);
 }
 
-async fn cmd_backup(source: PathBuf, dest: PathBuf, decrypt: DecryptOpts) -> Result<()> {
+async fn cmd_backup(
+    source: PathBuf,
+    dest: PathBuf,
+    iso: bool,
+    dvd_region_free: bool,
+    dvd_region: Option<u8>,
+    decrypt: DecryptOpts,
+) -> Result<()> {
     let opts = backup::BackupOptions {
         region: decrypt.region_patch(),
         region_free: decrypt.region_free(),
+        iso,
+        dvd_region_free: dvd_region_free || dvd_region.is_some(),
+        dvd_region,
     };
+    let warn_bdj = !decrypt.region_free().enabled();
     let dest_display = dest.clone();
     let report = tokio::task::spawn_blocking(move || backup::run(&source, &dest, &opts)).await??;
-    region::print_report_opts(&report.region, !decrypt.region_free().enabled());
-    region_free::print_ladder(&report.ladder);
-    println!(
-        "wrote {} files to {} (AACS omitted)",
-        report.files,
-        dest_display.display()
-    );
+    if report.dvd.is_none() {
+        region::print_report_opts(&report.region, warn_bdj);
+        region_free::print_ladder(&report.ladder);
+        println!(
+            "wrote {} files to {} ({})",
+            report.files,
+            dest_display.display(),
+            if report.iso {
+                "UDF 2.50 ISO, AACS omitted"
+            } else {
+                "AACS omitted"
+            }
+        );
+    } else {
+        dvd_backup::print_report(report.dvd.as_ref().unwrap());
+        println!(
+            "wrote {} files to {}{}",
+            report.files,
+            dest_display.display(),
+            if report.iso { " (DVD hybrid ISO)" } else { "" }
+        );
+    }
     Ok(())
 }
 

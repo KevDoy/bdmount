@@ -8,36 +8,173 @@
 
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 
 use crate::decrypt::{self, DecryptEngine};
 use crate::disc::{self, DiscTree, Node, NodeKind, TreeOptions};
+use crate::dvd_backup::{self, DvdReport};
 use crate::rawudf::RawUdf;
-use crate::region::{self, RegionPatch, RegionReport};
-use crate::region_free::{self, LadderReport, RegionFreeOptions};
+use crate::region::{self, BdjScan, RegionPatch, RegionReport};
+use crate::region_free::{self, LadderAction, LadderReport, RegionFreeOptions};
 
 #[derive(Debug, Clone)]
 pub struct BackupOptions {
     pub region: Option<RegionPatch>,
     pub region_free: RegionFreeOptions,
+    /// Write a UDF / hybrid ISO. Also implied when `dest` ends in `.iso`.
+    pub iso: bool,
+    /// DVD only: CSS decrypt + region mask + RCE. Off keeps a byte-for-byte copy.
+    pub dvd_region_free: bool,
+    /// DVD player region 1-8 substituted for `SPRM(20)`. Implies [`Self::dvd_region_free`].
+    pub dvd_region: Option<u8>,
 }
 
+impl Default for BackupOptions {
+    fn default() -> Self {
+        Self {
+            region: None,
+            region_free: RegionFreeOptions {
+                region: crate::movie_object::Region::A,
+                country: None,
+                bdj: crate::region_free::BdjMode::Off,
+                signatures: crate::bdj_jar::SignatureMode::Strip,
+                fallback: crate::region_free::FallbackMode::Off,
+            },
+            iso: false,
+            dvd_region_free: false,
+            dvd_region: None,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct BackupReport {
     pub files: usize,
     pub region: RegionReport,
     pub ladder: LadderReport,
+    pub dvd: Option<DvdReport>,
+    pub iso: bool,
 }
 
 pub fn run(source: &Path, dest: &Path, opts: &BackupOptions) -> Result<BackupReport> {
-    prepare_dest(source, dest)?;
-    if source.starts_with("/dev/") {
-        run_device(source, dest, opts)
-    } else {
-        run_folder(source, dest, opts)
+    let iso = opts.iso || dest_is_iso(dest);
+    match crate::media::detect(source)? {
+        crate::media::DiscKind::Dvd => {
+            if opts.region.is_some() || opts.region_free.enabled() {
+                eprintln!(
+                    "warning: HDMV --strip-region / --bdj / --hdmv-fallback apply to Blu-ray. DVD region removal is --region-free."
+                );
+            }
+            let outcome = dvd_backup::run(
+                source,
+                dest,
+                &dvd_backup::DvdOpts {
+                    region_free: opts.dvd_region_free || opts.dvd_region.is_some(),
+                    target_region: opts.dvd_region,
+                },
+                iso,
+            )?;
+            let (region, ladder) = quiet_bd();
+            Ok(BackupReport {
+                files: outcome.files,
+                region,
+                ladder,
+                dvd: Some(outcome.report),
+                iso,
+            })
+        }
+        crate::media::DiscKind::BluRay => run_bluray(source, dest, opts, iso),
     }
+}
+
+fn dest_is_iso(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
+}
+
+fn quiet_bd() -> (RegionReport, LadderReport) {
+    (
+        RegionReport {
+            bdj: BdjScan {
+                jar_present: false,
+                bdj_objects: Some(0),
+                index_error: None,
+            },
+            patches: Vec::new(),
+        },
+        LadderReport {
+            action: LadderAction::None,
+            jars: Vec::new(),
+            unpacked_classes: 0,
+            warnings: Vec::new(),
+            main_playlist: None,
+        },
+    )
+}
+
+fn run_bluray(source: &Path, dest: &Path, opts: &BackupOptions, iso: bool) -> Result<BackupReport> {
+    if opts.dvd_region_free || opts.dvd_region.is_some() {
+        eprintln!(
+            "warning: --region-free applies to DVD. This disc is a Blu-ray; HDMV flags are --strip-region, --bdj, and --hdmv-fallback."
+        );
+    }
+    if !iso {
+        prepare_dest(source, dest)?;
+        return if source.starts_with("/dev/") {
+            run_device(source, dest, opts)
+        } else {
+            run_folder(source, dest, opts)
+        };
+    }
+    prepare_iso_dest(source, dest)?;
+    let staging = temp_dir("bd-iso")?;
+    let staged = staging.clone();
+    let result = (|| {
+        let mut report = if source.starts_with("/dev/") {
+            run_device(source, &staged, opts)?
+        } else {
+            run_folder(source, &staged, opts)?
+        };
+        crate::isoimg::write_udf250(&staged, dest)?;
+        report.iso = true;
+        Ok(report)
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+fn prepare_iso_dest(source: &Path, dest: &Path) -> Result<()> {
+    if let (Ok(dest_c), Ok(src_c)) = (dest.canonicalize(), source.canonicalize())
+        && dest_c.starts_with(&src_c)
+    {
+        bail!(
+            "destination {} is inside {}",
+            dest.display(),
+            source.display()
+        );
+    }
+    if dest.exists() {
+        bail!("destination {} already exists", dest.display());
+    }
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn temp_dir(kind: &str) -> Result<PathBuf> {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("bdmount-{kind}-{n}"));
+    fs::create_dir_all(&path)?;
+    Ok(path)
 }
 
 fn run_folder(source: &Path, dest: &Path, opts: &BackupOptions) -> Result<BackupReport> {
@@ -56,6 +193,8 @@ fn run_folder(source: &Path, dest: &Path, opts: &BackupOptions) -> Result<Backup
             files,
             region,
             ladder,
+            dvd: None,
+            iso: false,
         });
     }
     let (region, ladder) = finish(&mut tree, opts, read_node);
@@ -64,6 +203,8 @@ fn run_folder(source: &Path, dest: &Path, opts: &BackupOptions) -> Result<Backup
         files,
         region,
         ladder,
+        dvd: None,
+        iso: false,
     })
 }
 
@@ -92,6 +233,8 @@ fn run_device(source: &Path, dest: &Path, opts: &BackupOptions) -> Result<Backup
         files,
         region,
         ladder,
+        dvd: None,
+        iso: false,
     })
 }
 
@@ -258,6 +401,7 @@ mod tests {
                     country: "US".into(),
                 }),
                 region_free: region_free_off(),
+                ..BackupOptions::default()
             },
         )
         .unwrap();
@@ -314,6 +458,7 @@ mod tests {
             &BackupOptions {
                 region: None,
                 region_free: region_free_off(),
+                ..BackupOptions::default()
             },
         )
         .unwrap();
@@ -369,6 +514,7 @@ mod tests {
                     signatures: crate::bdj_jar::SignatureMode::Strip,
                     fallback: FallbackMode::Off,
                 },
+                ..BackupOptions::default()
             },
         )
         .unwrap();
@@ -410,6 +556,7 @@ mod tests {
                     signatures: crate::bdj_jar::SignatureMode::Strip,
                     fallback: FallbackMode::Direct,
                 },
+                ..BackupOptions::default()
             },
         )
         .unwrap();
@@ -442,5 +589,35 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&patched_dest);
         let _ = fs::remove_dir_all(&fb_dest);
+    }
+
+    #[test]
+    fn backup_to_iso_is_a_udf250_image() {
+        let root = scratch("iso-src");
+        let dest = scratch("iso-out").with_extension("iso");
+        fs::create_dir_all(root.join("BDMV/CLIPINF")).unwrap();
+        fs::write(root.join("BDMV/index.bdmv"), b"INDX0200").unwrap();
+        fs::write(root.join("BDMV/CLIPINF/00000.clpi"), vec![0x11; 3000]).unwrap();
+        let report = run(
+            &root,
+            &dest,
+            &BackupOptions {
+                iso: true,
+                ..BackupOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(report.iso);
+        assert!(report.dvd.is_none());
+        let mut udf = crate::rawudf::RawUdf::open(&dest).unwrap();
+        assert!(udf.has_bdmv());
+        assert_eq!(udf.read_at("BDMV/index.bdmv", 0, 8).unwrap(), b"INDX0200");
+        assert_eq!(udf.file_size("BDMV/CLIPINF/00000.clpi").unwrap(), 3000);
+        assert_eq!(
+            udf.read_at("BDMV/CLIPINF/00000.clpi", 0, 4).unwrap(),
+            vec![0x11; 4]
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_file(&dest);
     }
 }
